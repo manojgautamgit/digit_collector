@@ -1,54 +1,94 @@
 """
-dataset_manager.py
-==================
-Handles all CSV dataset operations for the multi-user guided collector.
+dataset_manager.py  —  Google Sheets backend
+=============================================
+Replaces the local CSV with a Google Sheet so data persists across
+Streamlit Cloud restarts and is accessible from anywhere.
 
-CSV columns (786 total):
-  contributor_name | label | pixel_1 … pixel_784
+Sheet structure (columns A → ABI, i.e. 786 columns):
+  contributor_name | label | pixel_1 | pixel_2 | … | pixel_784
 
-Key design decisions for a hosted, multi-user environment:
-  - File-level locking via portalocker (falls back to fcntl) so concurrent
-    writers from different browser sessions never corrupt the CSV.
-  - contributor_name column added so data can be filtered per user.
-  - Append-only writes; existing rows are never touched.
+Authentication uses a GCP Service Account whose credentials are stored
+in Streamlit secrets (st.secrets["gcp_service_account"]).
+
+Dependencies:
+    pip install gspread google-auth
 """
 
 from __future__ import annotations
 
-import csv
-import os
-from pathlib import Path
+import time
+from functools import lru_cache
 
-import pandas as pd
+import streamlit as st
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
-DATASET_FILENAME = "handwritten_digits_dataset.csv"
-NUM_PIXELS       = 784
-# contributor_name + label + 784 pixels = 786 columns
-TOTAL_COLUMNS    = NUM_PIXELS + 2
+SHEET_ID     = "1kKHbUoKDM-75Jts_AVcyhqBdr3zQCZCd5YbPDv8c-jQ"
+WORKSHEET    = "Sheet1"          # tab name inside the Google Sheet
+NUM_PIXELS   = 784
+TOTAL_COLS   = NUM_PIXELS + 2    # contributor_name + label + 784 pixels = 786
 
 HEADER: list[str] = (
     ["contributor_name", "label"]
     + [f"pixel_{i}" for i in range(1, NUM_PIXELS + 1)]
 )
 
-
-# ── Path helper ────────────────────────────────────────────────────────────────
-
-def get_dataset_path() -> Path:
-    return Path(os.path.dirname(os.path.abspath(__file__))) / DATASET_FILENAME
+# How many times to retry a Sheets API call on transient errors
+MAX_RETRIES = 3
+RETRY_DELAY = 2   # seconds
 
 
-# ── File management ────────────────────────────────────────────────────────────
+# ── Google Sheets client (cached per session) ─────────────────────────────────
 
-def ensure_dataset_exists() -> Path:
-    """Create the CSV with headers if it does not already exist."""
-    path = get_dataset_path()
-    if not path.exists():
-        with path.open("w", newline="") as fh:
-            csv.writer(fh).writerow(HEADER)
-    return path
+@st.cache_resource
+def _get_sheet():
+    """
+    Authenticate with the Google Sheets API and return the worksheet object.
+    Cached so we only authenticate once per Streamlit session.
+    """
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+
+    creds_dict = dict(st.secrets["gcp_service_account"])
+    # Streamlit stores multiline strings with literal \n — gspread needs real newlines
+    if "private_key" in creds_dict:
+        creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
+
+    creds  = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+    client = gspread.authorize(creds)
+    sheet  = client.open_by_key(SHEET_ID)
+    return sheet.worksheet(WORKSHEET)
+
+
+def _retry(fn, *args, **kwargs):
+    """Call fn(*args, **kwargs), retrying up to MAX_RETRIES on API errors."""
+    import gspread
+    last_exc = None
+    for attempt in range(MAX_RETRIES):
+        try:
+            return fn(*args, **kwargs)
+        except gspread.exceptions.APIError as exc:
+            last_exc = exc
+            time.sleep(RETRY_DELAY * (attempt + 1))
+    raise last_exc
+
+
+# ── Public API ─────────────────────────────────────────────────────────────────
+
+def ensure_dataset_exists() -> None:
+    """
+    Make sure the header row exists in the sheet.
+    If the sheet is empty, write the header. Safe to call on every startup.
+    """
+    ws = _get_sheet()
+    first_row = _retry(ws.row_values, 1)
+    if not first_row or first_row[0] != "contributor_name":
+        _retry(ws.insert_row, HEADER, index=1)
 
 
 def append_record(
@@ -57,11 +97,13 @@ def append_record(
     pixel_values: list[int],
 ) -> None:
     """
-    Append one validated record to the dataset CSV.
+    Append one record as a new row at the bottom of the sheet.
 
-    Thread/process-safe: uses an advisory lock file so that concurrent
-    Streamlit sessions writing from different users don't interleave rows.
-    Falls back to an unguarded write if the lock library is unavailable.
+    Parameters
+    ----------
+    contributor_name : str   — display name entered by the user
+    label            : int   — digit class 0-9
+    pixel_values     : list  — 784 ints in [0, 255]
     """
     if len(pixel_values) != NUM_PIXELS:
         raise ValueError(
@@ -69,82 +111,105 @@ def append_record(
         )
 
     row = [contributor_name.strip(), label] + pixel_values
-    if len(row) != TOTAL_COLUMNS:
+
+    if len(row) != TOTAL_COLS:
         raise ValueError(
-            f"Row has {len(row)} columns; expected {TOTAL_COLUMNS}."
+            f"Row has {len(row)} columns; expected {TOTAL_COLS}."
         )
 
-    path = ensure_dataset_exists()
-
-    try:
-        import portalocker  # type: ignore
-        with path.open("a", newline="") as fh:
-            portalocker.lock(fh, portalocker.LOCK_EX)
-            csv.writer(fh).writerow(row)
-            portalocker.unlock(fh)
-    except ImportError:
-        # portalocker not installed — safe enough for low-concurrency use
-        with path.open("a", newline="") as fh:
-            csv.writer(fh).writerow(row)
-
-
-# ── Statistics ─────────────────────────────────────────────────────────────────
-
-def load_dataset() -> pd.DataFrame | None:
-    """Load the full CSV; returns None if missing or empty."""
-    path = get_dataset_path()
-    if not path.exists():
-        return None
-    df = pd.read_csv(path)
-    return df if not df.empty else None
+    ws = _get_sheet()
+    _retry(ws.append_row, row, value_input_option="RAW")
 
 
 def get_statistics() -> dict:
     """
-    Return global dataset statistics for the admin dashboard.
+    Read the sheet and return summary statistics for the dashboard.
 
-    Keys
-    ----
-    total          : int
-    per_digit      : {0..9: count}
-    contributors   : int   — unique contributor names
-    dataset_path   : str
-    file_exists    : bool
-    file_size_kb   : float
+    Returns
+    -------
+    dict with keys:
+        total        : int
+        per_digit    : {0..9: count}
+        contributors : int
+        file_size_kb : float  (approximate, based on row count)
+        file_exists  : bool
+        dataset_path : str    (Google Sheets URL)
     """
-    path        = get_dataset_path()
-    file_exists = path.exists()
-    file_size   = (path.stat().st_size / 1024) if file_exists else 0.0
-    df          = load_dataset()
+    try:
+        ws      = _get_sheet()
+        records = _retry(ws.get_all_values)
+    except Exception:
+        return _empty_stats()
 
-    empty = {
-        "total":        0,
-        "per_digit":    {d: 0 for d in range(10)},
-        "contributors": 0,
-        "dataset_path": str(path),
-        "file_exists":  file_exists,
-        "file_size_kb": file_size,
-    }
-    if df is None:
-        return empty
+    # First row is header — skip it
+    data_rows = records[1:] if len(records) > 1 else []
+
+    total      = len(data_rows)
+    per_digit  = {d: 0 for d in range(10)}
+    names_seen = set()
+
+    for row in data_rows:
+        if len(row) < 2:
+            continue
+        try:
+            d = int(row[1])
+            if 0 <= d <= 9:
+                per_digit[d] += 1
+        except (ValueError, IndexError):
+            pass
+        if row[0]:
+            names_seen.add(row[0].strip().lower())
+
+    # Rough size estimate: ~1.5 KB per row (786 small integers)
+    approx_kb = total * 1.5
 
     return {
-        "total":        len(df),
-        "per_digit":    {d: int((df["label"] == d).sum()) for d in range(10)},
-        "contributors": int(df["contributor_name"].nunique()),
-        "dataset_path": str(path),
-        "file_exists":  file_exists,
-        "file_size_kb": file_size,
+        "total":        total,
+        "per_digit":    per_digit,
+        "contributors": len(names_seen),
+        "file_size_kb": approx_kb,
+        "file_exists":  True,
+        "dataset_path": f"https://docs.google.com/spreadsheets/d/{SHEET_ID}",
     }
 
 
 def get_contributor_digits(name: str) -> set[int]:
     """
     Return the set of digit labels already submitted by *name*.
-    Used to resume a session if the user reloads mid-way.
+    Used at login to resume a partial session.
+    Case-insensitive name matching.
     """
-    df = load_dataset()
-    if df is None:
+    try:
+        ws      = _get_sheet()
+        records = _retry(ws.get_all_values)
+    except Exception:
         return set()
-    user_rows = df[df["contributor_name"].str.strip().str.lower() == name.strip().lower()]
-    return set(user_rows["label"].unique().tolist())
+
+    name_lower = name.strip().lower()
+    digits: set[int] = set()
+
+    for row in records[1:]:      # skip header
+        if len(row) < 2:
+            continue
+        if row[0].strip().lower() == name_lower:
+            try:
+                digits.add(int(row[1]))
+            except ValueError:
+                pass
+
+    return digits
+
+
+def get_column_count() -> int:
+    return TOTAL_COLS
+
+
+def _empty_stats() -> dict:
+    return {
+        "total":        0,
+        "per_digit":    {d: 0 for d in range(10)},
+        "contributors": 0,
+        "file_size_kb": 0.0,
+        "file_exists":  False,
+        "dataset_path": f"https://docs.google.com/spreadsheets/d/{SHEET_ID}",
+    }

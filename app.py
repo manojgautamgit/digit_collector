@@ -714,18 +714,20 @@ def _render_stats_panel() -> None:
         )
     st.markdown(bars, unsafe_allow_html=True)
 
-    # CSV download
-    if stats["file_exists"] and total > 0:
+    # Google Sheets link (replaces local CSV download)
+    if total > 0:
         st.markdown("<div style='height:.5rem'></div>", unsafe_allow_html=True)
-        with open(csv_path, "rb") as f:
-            csv_bytes = f.read()
-        st.download_button(
-            "⬇  Download handwritten_digits_dataset.csv",
-            data=csv_bytes,
-            file_name="handwritten_digits_dataset.csv",
-            mime="text/csv",
-            use_container_width=True,
+        sheet_url = stats["dataset_path"]
+        st.markdown(
+            f'<a href="{sheet_url}" target="_blank" style="'
+            'font-family:IBM Plex Mono,monospace;font-size:.65rem;font-weight:700;'
+            'letter-spacing:.1em;text-transform:uppercase;color:var(--muted);'
+            'border:1px solid var(--muted);padding:6px 14px;border-radius:2px;'
+            'text-decoration:none;display:inline-block;margin-top:.3rem;'
+            '">&#9654;&nbsp;Open in Google Sheets</a>',
+            unsafe_allow_html=True,
         )
+
 
 
 # ══════════════════════════════════════════════════════════════════════════════

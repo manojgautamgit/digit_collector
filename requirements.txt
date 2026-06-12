@@ -5,3 +5,5 @@ numpy>=1.26.0
 pandas>=2.1.0
 opencv-python-headless>=4.9.0
 portalocker>=2.8.2
+gspread>=6.0.0
+google-auth>=2.29.0
