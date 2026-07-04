@@ -30,9 +30,10 @@ from dataset_manager import (
     append_record,
     ensure_dataset_exists,
     get_contributor_digits,
+    get_contributor_pixel_vectors,
     get_statistics,
 )
-from image_processor import ProcessingError, process_canvas_image, validate_record
+from image_processor import ProcessingError, check_similarity, process_canvas_image, validate_record
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Page config
@@ -307,6 +308,7 @@ def _init_state() -> None:
         "processed":         False,    # True once Process was clicked OK
         "error_msg":         "",
         "saved_this_step":   False,
+        "similarity_warning": None,   # dict {label, similarity} or None
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -343,12 +345,13 @@ def _load_pil(b64_string: str, uploaded) -> Image.Image | None:
 
 def _clear_drawing_state() -> None:
     """Reset per-digit working buffers (called when moving to next digit)."""
-    st.session_state.original_img    = None
-    st.session_state.mnist_img       = None
-    st.session_state.pixel_values    = None
-    st.session_state.processed       = False
-    st.session_state.error_msg       = ""
-    st.session_state.saved_this_step = False
+    st.session_state.original_img     = None
+    st.session_state.mnist_img        = None
+    st.session_state.pixel_values     = None
+    st.session_state.processed        = False
+    st.session_state.error_msg        = ""
+    st.session_state.saved_this_step  = False
+    st.session_state.similarity_warning = None
 
 
 def _advance_to_next_digit() -> None:
@@ -546,9 +549,11 @@ def render_draw_step() -> None:
         _clear_drawing_state()
         st.rerun()
 
-    # ── Submit: process + validate + save ─────────────────────────────────────
+    # ── Submit: process → similarity check → validate → save ─────────────────
     if btn_submit and not st.session_state.saved_this_step:
-        st.session_state.error_msg = ""
+        st.session_state.error_msg       = ""
+        st.session_state.similarity_warning = None
+
         if canvas_image is None:
             st.session_state.error_msg = (
                 f"Canvas is blank \u2014 please draw digit {digit} first."
@@ -558,12 +563,26 @@ def render_draw_step() -> None:
             try:
                 orig, mnist, pixels = process_canvas_image(canvas_image)
                 validate_record(digit, pixels)
-                append_record(name, digit, pixels)
-                st.session_state.original_img    = orig
-                st.session_state.mnist_img       = mnist
-                st.session_state.pixel_values    = pixels
-                st.session_state.saved_this_step = True
-                st.session_state.completed_digits.add(digit)
+
+                # ── Similarity check against all of this user's prior drawings ──
+                existing = get_contributor_pixel_vectors(name)
+                match    = check_similarity(pixels, existing)
+
+                if match is not None:
+                    # Too similar — warn and refuse to save
+                    st.session_state.similarity_warning = match
+                    st.session_state.original_img = orig
+                    st.session_state.mnist_img    = mnist
+                    st.session_state.pixel_values = pixels
+                else:
+                    # All good — save
+                    append_record(name, digit, pixels)
+                    st.session_state.original_img    = orig
+                    st.session_state.mnist_img       = mnist
+                    st.session_state.pixel_values    = pixels
+                    st.session_state.saved_this_step = True
+                    st.session_state.completed_digits.add(digit)
+
             except ProcessingError as exc:
                 st.session_state.error_msg = str(exc)
             except ValueError as exc:
@@ -571,6 +590,41 @@ def render_draw_step() -> None:
             except Exception as exc:
                 st.session_state.error_msg = f"Unexpected error: {exc}"
             st.rerun()
+
+    # ── Similarity warning banner (shown between buttons and success block) ────
+    sw = st.session_state.similarity_warning
+    if sw is not None:
+        pct         = int(sw["similarity"] * 100)
+        matched_lbl = sw["label"]
+        st.markdown(f"""
+        <div style="
+          background: rgba(255,184,0,.08);
+          border: 1.5px solid var(--amber);
+          border-radius: 3px;
+          padding: 1rem 1.25rem;
+          margin: .75rem 0;
+        ">
+          <div style="font-family:var(--font);font-size:.65rem;font-weight:700;
+               letter-spacing:.12em;text-transform:uppercase;color:var(--amber);
+               margin-bottom:.4rem;">
+            \u26a0  Drawing too similar to a previous submission
+          </div>
+          <div style="font-family:var(--font);font-size:.75rem;
+               color:var(--text);line-height:1.8;">
+            Your drawing for digit <b style="color:var(--green);">{digit}</b>
+            is <b style="color:var(--amber);">{pct}% similar</b>
+            to your earlier drawing for digit
+            <b style="color:var(--green);">{matched_lbl}</b>.<br>
+            This usually means you drew the same shape for multiple digits,
+            which would reduce the quality of the training dataset.<br><br>
+            <span style="color:var(--muted);">
+              Please clear the canvas and draw digit
+              <b style="color:var(--green);">{digit}</b>
+              in a clearly different style before submitting again.
+            </span>
+          </div>
+        </div>
+        """, unsafe_allow_html=True)
 
     # ── Success: show preview + continue button ───────────────────────────────
     if st.session_state.saved_this_step:

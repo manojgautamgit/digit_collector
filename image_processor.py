@@ -120,6 +120,70 @@ def validate_record(label: int, pixel_values: list[int]) -> None:
         raise ValueError("Pixel values must be in [0, 255].")
 
 
+# ── Similarity check ──────────────────────────────────────────────────────────
+
+# Threshold above which a drawing is considered "too similar" to a previous one
+SIMILARITY_THRESHOLD = 0.80
+
+
+def check_similarity(
+    new_pixels: list[int],
+    existing_vectors: list[dict],
+) -> dict | None:
+    """
+    Compare *new_pixels* against every previously saved drawing by this user.
+
+    Uses cosine similarity on the raw pixel vectors — fast, scale-invariant,
+    and effective at catching copy-paste / identical strokes across digits.
+
+    Parameters
+    ----------
+    new_pixels       : list[int]   — 784 pixel values of the new drawing
+    existing_vectors : list[dict]  — from get_contributor_pixel_vectors()
+                       each dict has {"label": int, "pixels": np.ndarray}
+
+    Returns
+    -------
+    None
+        if no existing drawing exceeds the similarity threshold.
+    dict
+        {"label": int, "similarity": float}  of the most similar match
+        if any drawing exceeds SIMILARITY_THRESHOLD.
+    """
+    if not existing_vectors:
+        return None
+
+    import numpy as np
+
+    new_vec = np.array(new_pixels, dtype=np.float32)
+    new_norm = np.linalg.norm(new_vec)
+
+    # All-black canvas guard — avoid division by zero
+    if new_norm < 1e-6:
+        return None
+
+    best_score  = 0.0
+    best_label  = -1
+
+    for entry in existing_vectors:
+        existing_vec  = entry["pixels"]
+        existing_norm = np.linalg.norm(existing_vec)
+
+        if existing_norm < 1e-6:
+            continue
+
+        cosine_sim = float(np.dot(new_vec, existing_vec) / (new_norm * existing_norm))
+
+        if cosine_sim > best_score:
+            best_score = cosine_sim
+            best_label = entry["label"]
+
+    if best_score >= SIMILARITY_THRESHOLD:
+        return {"label": best_label, "similarity": best_score}
+
+    return None
+
+
 # ── Private helpers ────────────────────────────────────────────────────────────
 
 def _to_greyscale(image: Image.Image) -> Image.Image:

@@ -200,6 +200,42 @@ def get_contributor_digits(name: str) -> set[int]:
     return digits
 
 
+def get_contributor_pixel_vectors(name: str) -> list[dict]:
+    """
+    Return all previously saved rows for *name* as a list of dicts:
+        [{"label": int, "pixels": np.ndarray(784,)}, ...]
+
+    Used by the similarity check before saving a new submission.
+    Fetches all sheet data in a single API call to minimise quota usage.
+    Returns an empty list on any error (fail-open: dont block the user).
+    """
+    import numpy as np
+
+    try:
+        ws      = _get_sheet()
+        records = _retry(ws.get_all_values)
+    except Exception:
+        return []
+
+    name_lower = name.strip().lower()
+    vectors: list[dict] = []
+
+    for row in records[1:]:          # skip header
+        if len(row) < TOTAL_COLS:
+            continue
+        if row[0].strip().lower() != name_lower:
+            continue
+        try:
+            label  = int(row[1])
+            pixels = np.array([int(v) for v in row[2:2 + NUM_PIXELS]],
+                               dtype=np.float32)
+            vectors.append({"label": label, "pixels": pixels})
+        except (ValueError, IndexError):
+            pass
+
+    return vectors
+
+
 def get_column_count() -> int:
     return TOTAL_COLS
 
